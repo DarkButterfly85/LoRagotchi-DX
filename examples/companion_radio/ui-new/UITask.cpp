@@ -121,6 +121,12 @@ static void tdeckTouchPoll() {
 #include "../LoRaFishSpecies.h"
 #include "LoRaFishLifeArt.h"
 #include "LoRaFishBattery.h"
+#if defined(LORAFISH_TDECK_PIXEL_ART) && defined(LILYGO_TDECK)
+#include "LoRaFishTDeckAquariumArt.h"
+#include "LoRaFishTDeckSceneDepth.h"
+#include "LoRaFishTDeckFish3D.h"
+#include "LoRaFishTDeckSpeciesArt.h"
+#endif
 #if LORAGOTCHI_SPECIES_EDITION
 #include "LoRaFishWaterSprite.h"
 #if LORAGOTCHI_HAS_AIR
@@ -998,8 +1004,15 @@ static void loRaFishNaturalPositionForStage(int w, uint8_t stage, unsigned long 
 
   const int margin=20;                 // sprite-safe left/right tank margin
   const int span=max(1,w-(margin*2));
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  // Cosine easing removes the sharp triangular-path reversal while keeping
+  // the same full left-to-right-and-back swim period.
+  const float eased=0.5f-0.5f*cosf(phase*6.2831853f);
+  x=margin+(int)(span*eased+0.5f);
+#else
   x=right ? margin+(int)(span*phase*2.0f)
           : margin+(int)(span*(1.0f-phase)*2.0f);
+#endif
   y=38+(int)(2.0f*sinf((millis()+phaseOffset)/650.0f));
 #endif
 }
@@ -2438,12 +2451,177 @@ static void drawCardputerTankDepth(DisplayDriver& d) {
 }
 #endif
 
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+// Four-frame 3D fish renderer. Shading is stored as a compact greyscale map and
+// tinted at runtime, preserving the fish's inherited body/scale colour genes.
+static bool tdeckSceneActive=false;
+// Warp only the two painted wreck-side plant patches. The same inverse
+// mapping is used for the colour and depth layers, once per frame.
+struct WreckPlantPatch { int x,y,w,h; };
+static constexpr WreckPlantPatch wreckPlants[]={{83,145,38,51},{210,124,34,70}};
+static int8_t wreckPlantShift[2][70];
+static int wreckPlantSourceX(int i,int x,int row) {
+  const auto& p=wreckPlants[i];
+  int edge=min(x,p.w-1-x);
+  int taper=min(6,edge);
+  return x+(wreckPlantShift[i][row]*taper)/6;
+}
+static uint8_t wreckSceneDepthAt(int x,int y) {
+  for(int i=0;i<2;i++) {
+    const auto& p=wreckPlants[i];
+    if(x>=p.x && x<p.x+p.w && y>=p.y && y<p.y+p.h)
+      return TDeckSceneDepth::at(p.x+wreckPlantSourceX(i,x-p.x,y-p.y),y);
+  }
+  return TDeckSceneDepth::at(x,y);
+}
+// Low-amplitude caustics, evaluated in screen space so the plant patches
+// and the underlying scenery share the same illumination. No per-pixel trig.
+static uint8_t shimmerWave[256];
+static uint8_t shimmerPhase, shimmerRayPhase;
+static bool shimmerReady=false;
+static void prepareAquariumShimmer(uint32_t now) {
+  if(!shimmerReady) {
+    for(int i=0;i<256;i++) shimmerWave[i]=(uint8_t)roundf(127.5f+127.5f*sinf(i*0.0245436926f));
+    shimmerReady=true;
+  }
+  shimmerPhase=(uint8_t)(now/24UL);
+  shimmerRayPhase=(uint8_t)(now/65UL);
+}
+static uint16_t aquariumShimmer(uint16_t c,int x,int y) {
+  const int a=shimmerWave[(uint8_t)(x*5+y*3+shimmerPhase)];
+  const int b=shimmerWave[(uint8_t)(x*3-y*5-shimmerPhase*2)];
+  const int ray=shimmerWave[(uint8_t)(x*2-y+shimmerRayPhase)];
+  // Broad shafts above; intersecting soft caustics on wreck and seabed.
+  const int surface=(ray*(240-y))/240;
+  const int caustic=((a*b)>>8)*min(120,max(0,y-95))/120;
+  const int light=(surface+caustic)/2;
+  // Maximum additions: 1 red, 3 green, 1 blue RGB565 steps.
+  const int r=min(31,((c>>11)&31)+(light>>7));
+  const int g=min(63,((c>>5)&63)+(light>>6));
+  const int bl=min(31,(c&31)+(light>>7));
+  return (uint16_t)((r<<11)|(g<<5)|bl);
+}
+static void drawShimmeringAquarium(DisplayDriver& d) {
+  static uint16_t strip[320*8];
+  prepareAquariumShimmer(millis());
+  for(int y=0;y<240;y+=8) {
+    for(int j=0;j<8;j++) for(int x=0;x<320;x++)
+      strip[j*320+x]=aquariumShimmer(LoRaFishTDeckAquariumArt::background[(y+j)*320+x],x,y+j);
+    d.drawRGBBitmap(0,y,strip,320,8);
+  }
+}
+static void drawWreckPlants(DisplayDriver& d) {
+  static uint16_t patch[38*70];
+  const uint32_t now=millis();
+  for(int i=0;i<2;i++) {
+    const auto& p=wreckPlants[i];
+    for(int y=0;y<p.h;y++) {
+      float root=(float)(p.h-1-y)/(p.h-1);
+      float top=min(1.0f,y/7.0f);
+      wreckPlantShift[i][y]=(int8_t)roundf(3.0f*root*top*sinf(now/(i?980.0f:1230.0f)+i*1.8f+y*0.055f));
+      for(int x=0;x<p.w;x++)
+        patch[y*p.w+x]=aquariumShimmer(LoRaFishTDeckAquariumArt::background[(p.y+y)*320+p.x+wreckPlantSourceX(i,x,y)],p.x+x,p.y+y);
+    }
+    d.drawRGBBitmap(p.x,p.y,patch,p.w,p.h);
+  }
+}
+
+static float tdeckFishDepth(uint32_t t, uint32_t offset=0) {
+  return 1.9f+1.45f*sinf((t+offset)/4100.0f);
+}
+static void drawTDeck3DFish(DisplayDriver& d, int x, int y, bool right,
+                            uint8_t stage, const LoRaFishAppearance& appearance,
+                            uint16_t species=0, uint32_t animNow=0, bool useSpecies=false) {
+  using namespace LoRaFishTDeckFish3D;
+  static uint16_t pixels[WIDTH * HEIGHT];
+  static uint8_t maskBits[HEIGHT * MASK_STRIDE];
+  const uint8_t frame=(uint8_t)(((useSpecies ? animNow : millis())/84UL)&3U);
+  const uint8_t* shadeSrc = frame==0 ? shade0 : frame==1 ? shade1 : frame==2 ? shade2 : shade3;
+  const uint8_t* maskSrc  = frame==0 ? mask0  : frame==1 ? mask1  : frame==2 ? mask2  : mask3;
+  const uint16_t body=(appearance.body==0xFF) ? 0xFFFF : loRaFishColorValue(appearance.body);
+  const uint16_t scales=(appearance.scales==0xFF) ? body : loRaFishColorValue(appearance.scales);
+  const int br=(body>>11)&31, bg=(body>>5)&63, bb=body&31;
+  const int sr=(scales>>11)&31, sg=(scales>>5)&63, sb=scales&31;
+  static const uint8_t stageW[4]={20,30,42,46};
+  static const uint8_t stageH[4]={17,25,35,38};
+  const uint8_t st=stage>3 ? 3 : stage;
+  // The same fish moves through three apparent depth planes: distant fish are
+  // smaller, while fish nearer the viewer grow subtly without changing speed.
+  const float depth=useSpecies ? tdeckFishDepth(millis(), 0) : 0.4f;
+  const float depthScale=tdeckSceneActive ? 0.76f+depth*0.12f : 1.0f;
+  const int outW=max(16,min((int)WIDTH,(int)(stageW[st]*depthScale+0.5f)));
+  const int outH=max(14,min((int)HEIGHT,(int)(stageH[st]*depthScale+0.5f)));
+  const int stride=(outW+7)/8;
+  const uint16_t* art=nullptr;
+  const bool painted=useSpecies && species<=1;
+  if (painted) {
+    const unsigned variant=species==1 ? 3 : (appearance.scales%3);
+    art=TDeckSpeciesArt::painted[variant*4+frame];
+  } else if (useSpecies && species>=2 && species<15) {
+    art=TDeckSpeciesArt::relief[(species-2)*2+((frame==1 || frame==2)?1:0)];
+  }
+  memset(maskBits,0,sizeof(maskBits));
+  for (int dy=0;dy<outH;dy++) {
+    const int sy=(dy*HEIGHT)/outH;
+    for (int dx=0;dx<outW;dx++) {
+      int sx=(dx*WIDTH)/outW;
+      if (!right) sx=WIDTH-1-sx;
+      const int srcIndex=sy*WIDTH+sx;
+      if (art) {
+        const uint16_t sample=pgm_read_word(art+srcIndex);
+        if (!sample) continue;
+        maskBits[dy*stride+(dx>>3)] |= (uint8_t)(0x80>>(dx&7));
+        if (painted) {
+          // Preserve species markings; inherited tint is strongest on saturated body pixels.
+          int r=(sample>>11)&31,g=(sample>>5)&63,b=sample&31;
+          const int hi=max(r,max(g/2,b)),lo=min(r,min(g/2,b));
+          if (appearance.body!=0xFF && hi-lo>7) {
+            const int l=(r*2+g+b*2)/6;
+            r=(r*3+br*l/31)/4; g=(g*3+bg*l/31)/4; b=(b*3+bb*l/31)/4;
+          }
+          pixels[dy*outW+dx]=(uint16_t)((r<<11)|(g<<5)|b);
+        } else {
+          const int role=sample>>8, light=sample&255;
+          const uint16_t c=role==3 ? 0x2104 : role==2 ? scales : body;
+          const int r=((c>>11)&31)*light/255,g=((c>>5)&63)*light/255,b=(c&31)*light/255;
+          pixels[dy*outW+dx]=(uint16_t)((r<<11)|(g<<5)|b);
+        }
+        continue;
+      }
+      if (!(pgm_read_byte(maskSrc+(sy*MASK_STRIDE)+(sx>>3)) & (0x80>>(sx&7)))) continue;
+      maskBits[dy*stride+(dx>>3)] |= (uint8_t)(0x80>>(dx&7));
+      const int light=pgm_read_byte(shadeSrc+srcIndex);
+      // Scale-gene colour gently appears in the brighter scale highlights.
+      const int mix=light>188 ? min(48,(light-188)) : 0;
+      const int r=((br*(255-mix)+sr*mix)/255)*light/255;
+      const int g=((bg*(255-mix)+sg*mix)/255)*light/255;
+      const int b=((bb*(255-mix)+sb*mix)/255)*light/255;
+      pixels[dy*outW+dx]=(uint16_t)((r<<11)|(g<<5)|b);
+    }
+  }
+  if (tdeckSceneActive) {
+    for (int dy=0;dy<outH;dy++) for(int dx=0;dx<outW;dx++) {
+      if (wreckSceneDepthAt(x-outW/2+dx,y-outH/2+dy)>depth)
+        maskBits[dy*stride+(dx>>3)] &= (uint8_t)~(0x80>>(dx&7));
+    }
+  }
+  d.drawRGBBitmapMasked(x-outW/2,y-outH/2,pixels,maskBits,outW,outH);
+  d.setColor(UIColor::primary_txt);
+}
+#endif
+
 // pose = LoRaFishSpecies::Pose* bits from habitatPosition. Only a LANDED flyer gets a frozen wing frame;
 // a hovering fish wobbles at half speed; everything else (every airborne flyer) keeps the live clock.
 static void drawFishSpriteForStage(DisplayDriver& d,int x,int y,bool right,uint8_t stage,
                                   const LoRaFishAppearance& appearance,uint16_t species=0,uint8_t pose=0) {
   const uint32_t animNow=LoRaFishSpecies::animClock(pose,(uint32_t)millis());
   (void)animNow; // unused by builds without the species sprites
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  if (LoRaFishSpecies::waterKnown(species)) {
+    drawTDeck3DFish(d,x,y,right,stage,appearance,species,animNow,true);
+    return;
+  }
+#endif
 #if LORAGOTCHI_SPECIES_EDITION
   species=LoRaFishSpecies::renderId(species);
 #if LORAGOTCHI_DXPRO
@@ -2494,6 +2672,12 @@ static void drawFishSpriteForStage(DisplayDriver& d,int x,int y,bool right,uint8
   }
 #else
   (void)species;
+#endif
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  if (species==0) {
+    drawTDeck3DFish(d,x,y,right,stage,appearance);
+    return;
+  }
 #endif
 #if defined(LORAFISH_TDECK_PIXEL_ART)
   // Two-tone pixel shadow and animated sparkle; original evolution sprites
@@ -2623,7 +2807,13 @@ static void drawHomeFishSprite(DisplayDriver& display,int x,int y,bool right,uin
 static void drawLoRaFishHeader(DisplayDriver& display, const char* title,
                                const char* right) {
   const int w=display.width();
+#if defined(LORAFISH_TDECK_PIXEL_ART) && defined(LILYGO_TDECK)
+  display.setColor(0x0010);
+  display.fillRect(0,0,w,17);
+  display.setColor(0xFFFF);
+#else
   display.setColor(UIColor::primary_txt);
+#endif
   display.setTextSize(1);
   display.setCursor(2,5);
   display.print(title);
@@ -2774,6 +2964,9 @@ static void drawLoRaFishMemorialSprite(DisplayDriver& display,int centerX) {
 }
 
 static void drawLoRaFishTankStatusBar(DisplayDriver& display,const char* stage,UITask* task) {
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  return; // Native bottom ribbon replaces the legacy packet footer.
+#endif
   char packetCount[8];
   const uint32_t packets=lorafish_rf_sample_seq;
   if (packets<10000UL) {
@@ -2793,9 +2986,76 @@ static void drawLoRaFishTankStatusBar(DisplayDriver& display,const char* stage,U
   display.drawTextCentered(display.width()/2,display.height()-9,status);
 }
 
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+static void drawTDeckPixelAquarium(DisplayDriver& d);
+static void drawTDeckAmbientSchool(DisplayDriver& d);
+
+static void drawLoRaFishBubbles(DisplayDriver& d);
+static bool loRaFishAnimalHome();
+
+// Small shaded lifecycle sprites, drawn into the existing framebuffer.
+static uint16_t lifeRGB(int r,int g,int b) {
+  return (uint16_t)(((r>>3)<<11)|((g>>2)<<5)|(b>>3));
+}
+static void drawTDeckLifeEgg(DisplayDriver& d,int cx,int cy,bool pending) {
+  const uint32_t elapsed=millis()-fishLastMinute;
+  const long left=pending ? 60000L : (long)(LORAFISH_EGG_MINUTES-fish.ageMinutes)*60000L-(long)(elapsed<60000UL?elapsed:60000UL);
+  const int phase=left>12000 ? 0 : left>0 ? 1+(12000-left)/2400 : 5;
+  const float tilt=sinf(millis()/190.0f)*(phase?0.22f:0.045f);
+  const float cs=cosf(tilt), sn=sinf(tilt);
+  uint16_t pixels[48*48]={}; uint8_t mask[48*6]={};
+  for(int y=0;y<48;y++) for(int x=0;x<48;x++) {
+    float dx=x-23.5f,dy=y-23.5f;
+    float u=(dx*cs+dy*sn)/(15.5f+dy*0.07f),v=(-dx*sn+dy*cs)/20.0f;
+    float q=u*u+v*v; if(q>=1.0f) continue;
+    float z=sqrtf(1.0f-q), light=0.48f+0.52f*z-0.17f*u-0.12f*v;
+    if(light>1)light=1; if(light<0.25f)light=0.25f;
+    const float crack=0.12f*sinf(v*19.0f)+0.05f*sinf(v*41.0f);
+    if(phase>=4 && v < -0.43f && u>crack) continue;
+    bool split=phase && v<(-0.70f+phase*0.24f) && fabsf(u-crack)<0.045f;
+    uint16_t c=split?lifeRGB(48,55,49):lifeRGB((int)(228*light),(int)(240*light),(int)(205*light));
+    if(!split && ((x*17+y*31)%97==0)) c=lifeRGB(160,176,139);
+    pixels[y*48+x]=c; mask[y*6+x/8]|=0x80>>(x&7);
+  }
+  d.drawRGBBitmapMasked(cx-24,cy-24,pixels,mask,48,48);
+  if(phase>=4) { d.setColor(0xD6B8); d.fillRect(cx+21,cy+8,4,3); d.fillRect(cx-23,cy+14,3,2); }
+}
+static void drawTDeckLifeMemorial(DisplayDriver& d,int cx,int cy) {
+  uint16_t pixels[40*48]={}; uint8_t mask[48*5]={};
+  for(int y=0;y<48;y++) for(int x=0;x<40;x++) {
+    int dx=x-20; bool base=y>=39 && y<45 && x>=2 && x<38;
+    bool stone=x>=6 && x<=33 && y>=8 && y<40 && (y>=20 || dx*dx+(y-20)*(y-20)<=196);
+    if(!base && !stone) continue;
+    int shade=base?105:150-x*2+(y<21?18:0);
+    if(x==6 || y==8 || y==39) shade+=35;
+    if(stone && ((abs(dx)<=1 && y>=17 && y<=30)||(abs(dx)<=6 && y>=21 && y<=23))) shade=65;
+    pixels[y*40+x]=lifeRGB(shade,shade+9,shade+5); mask[y*5+x/8]|=0x80>>(x&7);
+  }
+  d.drawRGBBitmapMasked(cx-20,cy-24,pixels,mask,40,48);
+}
+static void drawTDeckLifeScene(DisplayDriver& d) {
+  drawTDeckPixelAquarium(d); drawLoRaFishBubbles(d); drawTDeckAmbientSchool(d);
+}
+#endif
+
 static void drawLoRaFishEgg(DisplayDriver& display,UITask* task) {
   const int w=display.width(), h=display.height();
   char tb[8],db[24]; loRaFishClock(tb,sizeof(tb),db,sizeof(db));
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  if (!loRaFishAnimalHome()) {
+    drawTDeckLifeScene(display);
+    drawTDeckLifeEgg(display,w/2,h-55,false);
+
+    drawLoRaFishHeader(display,loRaFishDisplayName(),tb);
+    drawLoRaFishTankBattery(display,task,tb);
+    display.setColor(UIColor::secondary_txt);
+    #if !defined(LILYGO_TDECK) || !defined(LORAFISH_TDECK_PIXEL_ART)
+    display.fillRect(2,h-15,w-4,1);
+#endif
+    drawLoRaFishTankStatusBar(display,"0",task);
+    return;
+  }
+#endif
   drawLoRaFishHeader(display,loRaFishDisplayName(),tb);
   drawLoRaFishTankBattery(display,task,tb);
   #if defined(LORAFISH_CARDPUTER_25D) || defined(LILYGO_TDECK)
@@ -2804,7 +3064,9 @@ static void drawLoRaFishEgg(DisplayDriver& display,UITask* task) {
 #else
   drawLoRaFishEggSprite(display,w/2,24+LoRaFishLayout::bodyOffset(h));
 #endif
-  display.fillRect(2,h-15,w-4,1);
+  #if !defined(LILYGO_TDECK) || !defined(LORAFISH_TDECK_PIXEL_ART)
+    display.fillRect(2,h-15,w-4,1);
+#endif
 #if defined(LORAFISH_TALL_TANK)
   // LilyGo T-Watch S3: hatching countdown in the tall tank, above the footer line.
   {
@@ -2823,6 +3085,25 @@ static void drawLoRaFishEgg(DisplayDriver& display,UITask* task) {
 
 static void drawLoRaFishMemorial(DisplayDriver& display) {
   const int w=display.width(), h=display.height();
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  if (!loRaFishAnimalHome()) {
+    drawTDeckLifeScene(display);
+    drawTDeckLifeMemorial(display,w/2-(loRaFishPendingEgg?28:0),h-55);
+    if(loRaFishPendingEgg) drawTDeckLifeEgg(display,w/2+28,h-55,true);
+
+    drawLoRaFishHeader(display,loRaFishDisplayName(),"REST");
+    display.setColor(UIColor::secondary_txt);
+    #if !defined(LILYGO_TDECK) || !defined(LORAFISH_TDECK_PIXEL_ART)
+    display.fillRect(2,h-15,w-4,1);
+#endif
+    if(loRaFishPendingEgg) {
+      char generation[24];
+      snprintf(generation,sizeof(generation),"GEN %u HATCHING",(unsigned)(loRaFishGeneration<65535?loRaFishGeneration+1:65535));
+      display.drawTextCentered(w/2,h-35,generation);
+    } else display.drawTextCentered(w/2,h-35,"Long press reset in OPTIONS");
+    return;
+  }
+#endif
   drawLoRaFishHeader(display,loRaFishDisplayName(),"REST");
   display.setColor(UIColor::primary_txt);
   if (loRaFishPendingEgg) {
@@ -2833,7 +3114,9 @@ static void drawLoRaFishMemorial(DisplayDriver& display) {
     drawLoRaFishMemorialSprite(display,w/2);
   }
   display.setColor(UIColor::secondary_txt);
-  display.fillRect(2,h-15,w-4,1);
+  #if !defined(LILYGO_TDECK) || !defined(LORAFISH_TDECK_PIXEL_ART)
+    display.fillRect(2,h-15,w-4,1);
+#endif
   if (loRaFishPendingEgg) {
     char generation[24];
     const uint16_t nextGeneration=loRaFishGeneration<65535 ? loRaFishGeneration+1 : 65535;
@@ -2852,8 +3135,22 @@ static const char* loRaFishOptionLabel(LoRaFishOption option) {
 
 // List menus pass flow=true: they are laid out in real panel rows (LoRaFishMenuLayout), so the hint sits on
 // the panel's bottom edge. Pages still drawn in the stretched 64 px frame keep their historic row 56.
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+static void drawLoRaFishMenuLabel
+    (DisplayDriver& display, int y, bool selected, const char* label);
+#endif
+
 static void drawLoRaFishMenuHint(DisplayDriver& display, bool flow=false) {
   display.setColor(UIColor::secondary_txt);
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  if (flow) {
+    display.setColor(0x19A9);
+    display.fillRect(0, display.height()-23, display.width(), 23);
+    display.setColor(0xFFFF);
+    display.drawTextCentered(display.width()/2, display.height()-16, "1:NEXT  2:BACK  HOLD:OK");
+    return;
+  }
+#endif
   const int y = flow ? LoRaFishMenuLayout::hintY(display.height(), display.menuRowPitch()) : 56;
 #if defined(LORAFISH_WATCH_TOUCH)
   // LilyGo T-Watch S3: the footer already shows the taps; only hold needs a hint.
@@ -2891,8 +3188,12 @@ static void drawLoRaFishValuePicker(DisplayDriver& display) {
           : LoRaFishSpecies::label(LoRaFishSpecies::setSelectionId(loRaFishProSet, item - 1));
       char line[32];
       snprintf(line, sizeof(line), "%c %s", item == value ? '>' : ' ', name);
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+      drawLoRaFishMenuLabel(display, LoRaFishMenuLayout::rowYFor(display,row), item == value, name);
+#else
       display.setCursor(3, LoRaFishMenuLayout::rowYFor(display, row));
       display.print(line);
+#endif
     }
     drawLoRaFishMenuHint(display, true);
     return;
@@ -2937,7 +3238,16 @@ static void drawLoRaFishValuePicker(DisplayDriver& display) {
   }
   drawLoRaFishHeader(display, titles[static_cast<uint8_t>(setting)], "");
   display.setColor(UIColor::primary_txt);
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  display.setColor(0x2450);
+  display.fillRect(12,24,w-24,12);
+  display.setColor(0xFFFF);
+  display.setTextSize(2);
   display.drawTextCentered(w/2, 27, text);
+  display.setTextSize(1);
+#else
+  display.drawTextCentered(w/2, 27, text);
+#endif
   display.setColor(UIColor::secondary_txt);
   if (setting == LoRaFishSetting::SerialSpeed) {   // saved now, used after a restart: say so (18 characters, fits 128 px)
     display.drawTextCentered(w/2, 42, "Hold: save, reboot");
@@ -3054,7 +3364,11 @@ static void drawLoRaFishOptions(DisplayDriver& display, UITask* task) {
 #else
     display.setCursor(3, LoRaFishMenuLayout::rowYFor(display, row));
 #endif
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+    drawLoRaFishMenuLabel(display, LoRaFishMenuLayout::rowYFor(display,row), option == loRaFishOption, loRaFishOptionLabel(option));
+#else
     display.print(line);
+#endif
   }
 #if defined(LORAFISH_CARDPUTER_25D)
   display.setTextSize(1);
@@ -3079,7 +3393,11 @@ static void drawLoRaFishAdvertMenu(DisplayDriver& display) {
     snprintf(line, sizeof(line), "%c %s",
              row == static_cast<uint8_t>(loRaFishAdvertMenu.selected()) ? '>' : ' ', labels[row]);
     display.setCursor(3, LoRaFishMenuLayout::rowYFor(display, row, LoRaFishMenuLayout::kTop, 11));
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+    drawLoRaFishMenuLabel(display, LoRaFishMenuLayout::rowYFor(display,row), row == static_cast<uint8_t>(loRaFishAdvertMenu.selected()), labels[row]);
+#else
     display.print(line);
+#endif
   }
   display.setColor(UIColor::secondary_txt);
   drawLoRaFishMenuHint(display, true);
@@ -3199,6 +3517,22 @@ static void drawLoRaFishGuessGame(DisplayDriver& display) {
 
 // Explicit positions support advancing drivers and stationary ST7789 print().
 static void drawLoRaFishMenuLabel(DisplayDriver& display, int y, bool selected, const char* label) {
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  const int w=display.width();
+  display.setColor(selected ? 0x2450 : 0x1128);
+  display.fillRect(4,y-1,w-8,21);
+  display.setColor(selected ? 0x4EBD : 0x326B);
+  display.fillRect(4,y-1,3,21);
+  display.setColor(selected ? 0xFFFF : 0xD6DB);
+  const bool large = loRaFishPage == 5 || loRaFishPage == LORAFISH_ADVERT_PAGE ||
+      loRaFishPage == 8 || loRaFishPage == 12 || loRaFishPage == 13 || loRaFishPage == 15;
+  if (large) display.setTextSize(2);
+  display.setCursor(13,y+(large ? 2 : 0));
+  display.print(label);
+  display.setTextSize(1);
+  display.setColor(UIColor::primary_txt);
+  return;
+#endif
   if (selected) {
     display.setCursor(3, y);
     display.print(">");
@@ -3386,18 +3720,50 @@ static void drawLoRaFishName(DisplayDriver& display, int y, const char* name, si
   display.drawTextCentered(display.width() / 2, y, text);
 }
 
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+static void tdeckPanel(DisplayDriver& d,int x,int y,int w,int h) {
+  d.setColor(0x326B); d.fillRect(x+2,y,w-4,h); d.fillRect(x,y+2,w,h-4);
+  d.setColor(0x1128); d.fillRect(x+2,y+1,w-4,h-2); d.fillRect(x+1,y+3,w-2,h-6);
+  d.setColor(0x4EBD); d.fillRect(x+2,y+5,2,h-10);
+}
+static void tdeckPage(DisplayDriver& d,const char* title,const char* right) {
+  d.setColor(0x08C4); d.fillRect(0,0,d.width(),d.height());
+  drawLoRaFishHeader(d,title,right);
+}
+static void tdeckText(DisplayDriver& d,int x,int y,const char* text,int size=1,uint16_t color=0xFFFF) {
+  d.setColor(color); d.setTextSize(size);
+  while (size > 1 && d.getTextWidth(text) > d.width()-20) d.setTextSize(--size);
+  d.drawTextCentered(x,y,text); d.setTextSize(1);
+}
+static void tdeckFooter(DisplayDriver& d,const char* hint) {
+  d.setColor(0x19A9); d.fillRect(0,d.height()-23,d.width(),23);
+  tdeckText(d,d.width()/2,d.height()-16,hint);
+}
+#endif
+
 static void drawLoRaFishDX(DisplayDriver& display) {
   const int w=display.width(),h=display.height();
+  int y0=16,y1=27,y2=39,y3=47;
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  y0=42; y1=86; y2=132; y3=174;
+  tdeckPage(display,"DX VISIT","");
+  tdeckPanel(display,8,26,304,44); tdeckPanel(display,8,76,304,44);
+  tdeckPanel(display,8,126,304,78);
+#endif
   const bool choosingContact = loRaFishPage == LORAFISH_DX_CONTACT_PAGE;
   if (choosingContact && loRaFishVisitWarning) {
     drawLoRaFishHeader(display,"VISIT WARNING","");
     display.setColor(UIColor::primary_txt);
-    display.drawTextCentered(w/2,17,"Pet may appear");
-    display.drawTextCentered(w/2,27,"differently on older");
-    display.drawTextCentered(w/2,37,"or other habitats.");
+    display.drawTextCentered(w/2,y0+1,"Pet may appear");
+    display.drawTextCentered(w/2,y1,"differently on older");
+    display.drawTextCentered(w/2,y2-2,"or other habitats.");
     display.setColor(UIColor::secondary_txt);
-    display.drawTextCentered(w/2,47,loRaFishVisitContinue ? "Cancel   > Visit" : "> Cancel   Visit");
+    display.drawTextCentered(w/2,y3,loRaFishVisitContinue ? "Cancel   > Visit" : "> Cancel   Visit");
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+    tdeckFooter(display,"1:NEXT 2:BACK L:OK");
+#else
     drawLoRaFishMenuHint(display);
+#endif
     return;
   }
 
@@ -3409,46 +3775,46 @@ static void drawLoRaFishDX(DisplayDriver& display) {
       loragotchiDXGuestReturn.status==LoRaFishGuestReturn::Confirmed?"RETURN DELIVERED":"Visit a friend";
   if (!choosingContact && loragotchiDXGuestReturn.status != LoRaFishGuestReturn::Idle &&
       (loragotchiDXHome.away || loragotchiDXHome.pending || loragotchiDXHome.committing))
-    display.drawTextCentered(w/2,16,returnStatus);
+    display.drawTextCentered(w/2,y0,returnStatus);
 
   if(loragotchiDXHome.away) {
-    display.drawTextCentered(w/2,27,loragotchiDXVisit.phase == LoRaFishVisit::Unconfirmed ?
+    display.drawTextCentered(w/2,y1,loragotchiDXVisit.phase == LoRaFishVisit::Unconfirmed ?
         "RETURN UNCONFIRMED" : loragotchiDXVisit.phase == LoRaFishVisit::Recall ? "RECALLING..." : (loragotchiDXAirFallback ? "FISH FALLBACK" : "PET AWAY"));
     display.setColor(UIColor::secondary_txt);
-    drawLoRaFishName(display,39,loragotchiDXHome.destinationName,sizeof(loragotchiDXHome.destinationName));
+    drawLoRaFishName(display,y2,loragotchiDXHome.destinationName,sizeof(loragotchiDXHome.destinationName));
   } else if(loragotchiDXHome.committing) {
-    display.drawTextCentered(w/2,28,loragotchiDXVisit.phase == LoRaFishVisit::Unconfirmed ?
+    display.drawTextCentered(w/2,y1+1,loragotchiDXVisit.phase == LoRaFishVisit::Unconfirmed ?
         "UNCONFIRMED" : loragotchiDXVisit.phase == LoRaFishVisit::Recall ? "RECALLING..." : (loragotchiDXAirFallback ? "DELIVERING FISH" : "DELIVERING..."));
     display.setColor(UIColor::secondary_txt);
-    drawLoRaFishName(display,40,loragotchiDXHome.destinationName,sizeof(loragotchiDXHome.destinationName));
+    drawLoRaFishName(display,y2+1,loragotchiDXHome.destinationName,sizeof(loragotchiDXHome.destinationName));
   } else if(loragotchiDXHome.pending) {
-    display.drawTextCentered(w/2,28,"CALLING...");
+    display.drawTextCentered(w/2,y1+1,"CALLING...");
     display.setColor(UIColor::secondary_txt);
-    drawLoRaFishName(display,40,loragotchiDXHome.destinationName,sizeof(loragotchiDXHome.destinationName));
+    drawLoRaFishName(display,y2+1,loragotchiDXHome.destinationName,sizeof(loragotchiDXHome.destinationName));
   } else if (!choosingContact) {
-    display.drawTextCentered(w/2,27,loragotchiDXVisit.phase == LoRaFishVisit::NoReply ? "NO REPLY - RETRY" : returnStatus);
+    display.drawTextCentered(w/2,y1,loragotchiDXVisit.phase == LoRaFishVisit::NoReply ? "NO REPLY - RETRY" : returnStatus);
     display.setColor(UIColor::secondary_txt);
 #if !defined(LORAFISH_WATCH_TOUCH)   // LilyGo T-Watch S3: the hold hint is at the bottom
 #if defined(WIO_TRACKER_L1)
-    display.drawTextCentered(w/2,39,"Center to choose");
+    display.drawTextCentered(w/2,y2,"Center to choose");
 #else
-    display.drawTextCentered(w/2,39,"Hold to choose");
+    display.drawTextCentered(w/2,y2,"Hold to choose");
 #endif
 #endif
   } else {
     ContactInfo c;
     if(loRaFishDXGetContact(c)) {
-      drawLoRaFishName(display,27,c.name,sizeof(c.name));
+      drawLoRaFishName(display,y1,c.name,sizeof(c.name));
       uint32_t row = 0;
       const uint32_t count = loRaFishDXContactCount(&row);
       char b[28]; snprintf(b,sizeof(b),"%lu/%lu habitats",
           (unsigned long)(row+1),(unsigned long)count);
       display.setColor(UIColor::secondary_txt);
-      display.drawTextCentered(w/2,39,b);
+      display.drawTextCentered(w/2,y2,b);
     } else {
-      display.drawTextCentered(w/2,27,"NO HABITATS");
+      display.drawTextCentered(w/2,y1,"NO HABITATS");
       display.setColor(UIColor::secondary_txt);
-      display.drawTextCentered(w/2,39,LORAGOTCHI_LAND_EDITION ? "Land-marked peers" : (LORAGOTCHI_AIR_EDITION || LORAGOTCHI_DXPRO) ? "Animal-marked peers" : "Water-marked friends");
+      display.drawTextCentered(w/2,y2,LORAGOTCHI_LAND_EDITION ? "Land-marked peers" : (LORAGOTCHI_AIR_EDITION || LORAGOTCHI_DXPRO) ? "Animal-marked peers" : "Water-marked friends");
     }
   }
   display.setColor(UIColor::secondary_txt);
@@ -3475,7 +3841,11 @@ static void drawLoRaFishDX(DisplayDriver& display) {
     else hint = "1:NEXT 2:BACK L:ASK";
   }
 #endif
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  tdeckFooter(display,hint);
+#else
   display.drawTextCentered(w/2,h-9,hint);
+#endif
 }
 
 // RF Monitor+ (colour screens only): what the pet heard in the last few minutes, by
@@ -3756,6 +4126,13 @@ static void drawLoRaFishGNSS(DisplayDriver& display, UITask* task) {
 // no spritesheets, dynamic allocation, or additional flash partitions.
 #if defined(LORAFISH_TDECK_PIXEL_ART) || defined(LORAFISH_COLOUR_TANK)
 static void drawTDeckPixelAquarium(DisplayDriver& d) {
+#if defined(LORAFISH_TDECK_PIXEL_ART) && defined(LILYGO_TDECK)
+  // The detailed 3D-style wreck is a static RGB565 backdrop. Fish, bubbles,
+  // care effects and the status header remain live, separately-rendered layers.
+  drawShimmeringAquarium(d);
+  drawWreckPlants(d);
+  return;
+#endif
   const int w=d.width(), h=d.height();
   const int top=17, bottom=h-17, span=bottom-top;
   if (span<30) return;
@@ -3812,6 +4189,33 @@ static void drawTDeckPixelAquarium(DisplayDriver& d) {
 }
 #endif
 
+// Lightweight T-Deck ambience. These effects are deliberately made from a
+// handful of RGB565 rectangles: no sprite allocation and very little SPI work.
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+static void drawTDeckAmbientSchool(DisplayDriver& d) {
+  const uint32_t t=millis();
+  // A small shoal of fully shaded 3D fry crosses the distant water plane.
+  static const int8_t baseY[4]={72,91,61,108};
+  static const uint8_t hue[4]={1,4,2,5};
+  for (int i=0;i<4;i++) {
+    const int x=(int)((t/(uint32_t)(105+i*19)+i*91)%356)-18;
+    const int y=baseY[i]+(int)(2.0f*sinf((t/730.0f)+i*1.7f));
+    const LoRaFishAppearance ambient={hue[i],hue[i],6};
+    drawTDeck3DFish(d,x,y,true,0,ambient);
+  }
+
+  // Slow, staggered suspended particles; avoid the header and floor HUD.
+  for (int i=0;i<7;i++) {
+    const int x=8+(i*47+(int)(t/(170+i*13)))%304;
+    const int y=42+(i*31+(int)(t/(330+i*21)))%126;
+    d.setColor((i&1)?0x2D7A:0x4E1B);
+    d.fillRect(x,y,1,1);
+  }
+}
+
+
+#endif
+
 static void drawLoRaFishBubbles(DisplayDriver& display) {
   const int h = display.height();
 
@@ -3823,7 +4227,12 @@ static void drawLoRaFishBubbles(DisplayDriver& display) {
 #ifdef LORAGOTCHI_NATIVE_UI
   if(h>64) {
     // Below the reaction/name rows, strictly above the floor (h-15).
-    const int top=35,bottom=h-19;
+    const int top=35;
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+    const int bottom=h-28;
+#else
+    const int bottom=h-19;
+#endif
     const unsigned span=(unsigned)std::max(1,bottom-top+1);
     y1=bottom-(millis()/180)%span;
     y2=bottom-(millis()/260+13)%span;
@@ -3845,6 +4254,30 @@ static void drawLoRaFishBubbles(DisplayDriver& display) {
 
 
 static void drawLoRaFishPoop(DisplayDriver& display, int x, int y, uint8_t phase) {
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  if (!loRaFishAnimalHome()) {
+    constexpr int W=16,H=12;
+    uint16_t pixels[W*H]={}; uint8_t mask[H*2]={};
+    for(int py=0;py<H;py++) for(int px=0;px<W;px++) {
+      int r=0,g=0,b=0; bool visible=false;
+      const float sx=(px-7.5f)/7.5f, sy=(py-10.0f)/1.8f;
+      if(sx*sx+sy*sy<1.0f) { r=43;g=55;b=42;visible=true; }
+      // Three overlapping lobes, lit from the upper left.
+      const float cx[]={7.5f,7.0f,8.0f}, cy[]={8.0f,5.8f,3.4f};
+      const float rx[]={6.4f,4.8f,2.8f}, ry[]={3.0f,2.7f,2.5f};
+      for(int k=0;k<3;k++) {
+        float u=(px-cx[k])/rx[k],v=(py-cy[k])/ry[k],q=u*u+v*v;
+        if(q>=1.0f) continue;
+        float light=0.56f+0.40f*sqrtf(1.0f-q)-0.14f*u-0.18f*v;
+        light=std::max(0.30f,std::min(1.0f,light));
+        r=(int)(145*light);g=(int)(100*light);b=(int)(58*light);visible=true;
+      }
+      if(visible) { pixels[py*W+px]=lifeRGB(r,g,b); mask[py*2+px/8]|=0x80>>(px&7); }
+    }
+    display.drawRGBBitmapMasked(x-3,y-3,pixels,mask,W,H);
+    return;
+  }
+#endif
   display.setColor(UIColor::primary_txt);
   int wobble = phase & 1;
 
@@ -3878,10 +4311,16 @@ static void drawLoRaFishPoop(DisplayDriver& display, int x, int y, uint8_t phase
 
 static void drawLoRaFishHygiene(DisplayDriver& display) {
   const int w=display.width(), h=display.height();
-  const int floorY=h-20;
+  int floorY=h-20;
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  floorY=h-32; // clear the bottom statistics ribbon
+#endif
   uint8_t wiggle=(millis()/350UL)&1;
 
   static const int poopX[3]={20,58,96};
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  if (!loRaFishCleaning)
+#endif
   for(uint8_t i=0;i<loRaFishPoopCount && i<LORAFISH_MAX_POOP;i++)
     drawLoRaFishPoop(display,poopX[i],floorY-8,wiggle ^ (i&1));
 
@@ -4314,9 +4753,15 @@ static void drawLoRaFishAquarium(DisplayDriver& display, UITask* task) {
   drawLoRaFishTankBattery(display,task,tb);
 
   display.setColor(UIColor::secondary_txt);
-  display.fillRect(2,h-15,w-4,1);
+  #if !defined(LILYGO_TDECK) || !defined(LORAFISH_TDECK_PIXEL_ART)
+    display.fillRect(2,h-15,w-4,1);
+#endif
   if (!loRaFishAnimalHome())
     drawLoRaFishBubbles(display);
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  tdeckSceneActive=!loRaFishAnimalHome();
+  if(tdeckSceneActive) drawTDeckAmbientSchool(display); // distant layer
+#endif
   //display.drawRect(15,21,2,2);
   //display.drawRect(24,31,3,3);
   //display.drawRect(w-18,20,2,2);
@@ -4351,6 +4796,10 @@ static void drawLoRaFishAquarium(DisplayDriver& display, UITask* task) {
   y=LoRaFishLayout::habitatY(y,h,
       (LoRaFishSpecies::waterMotion(loRaFishSpecies) && loRaFishSpecies!=LoRaFishSpecies::Jellyfish) ||
       (LORAGOTCHI_ANIMAL_EDITION && (LoRaFishSpecies::movement(loRaFishSpecies)==LoRaFishSpecies::Walk || LoRaFishSpecies::movement(loRaFishSpecies)==LoRaFishSpecies::Crawl)));
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  if (!loRaFishAnimalHome() && LoRaFishSpecies::waterKnown(loRaFishSpecies))
+    y=140+(int)(37.0f*sinf(millis()/3100.0f)); // explore the wreck and seabed
+#endif
   if (loRaFishFeeding) {
     const unsigned long elapsed=millis()-loRaFishFeedStarted;
     const int foodX=w/2+18;
@@ -4477,6 +4926,10 @@ static void drawLoRaFishAquarium(DisplayDriver& display, UITask* task) {
   gy=LoRaFishLayout::habitatY(gy,h,
       (LoRaFishSpecies::waterMotion(guestMotionSpecies) && guestMotionSpecies!=LoRaFishSpecies::Jellyfish) ||
       (LORAGOTCHI_ANIMAL_EDITION && (LoRaFishSpecies::movement(guestMotionSpecies)==LoRaFishSpecies::Walk || LoRaFishSpecies::movement(guestMotionSpecies)==LoRaFishSpecies::Crawl)));
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  if (!loRaFishAnimalHome() && LoRaFishSpecies::waterKnown(guestMotionSpecies))
+    gy=140+(int)(37.0f*sinf((millis()+4300UL)/3300.0f));
+#endif
   loRaFishBeginTravelAnimation(loRaFishGuestTravelAnimation,w,gx,gy);
   if (guestPresent) {
     // Same movement model as a lone fish, phase shifted by half a cycle.
@@ -4487,6 +4940,12 @@ static void drawLoRaFishAquarium(DisplayDriver& display, UITask* task) {
         loRaFishDrawTravelAnimation(display,loRaFishGuestTravelAnimation);
     if (!guestEntering && !loRaFishGuestTravelAnimation.active)
       drawFishSpriteForStage(display,gx,gy,gright,loragotchiDXGuest.stage,loRaFishGuestRenderAppearance(),loragotchiDXGuest.species,gpose);
+    // If the visitor is farther back (higher in the water column), redraw the
+    // home fish last so it correctly occludes the visitor where their sprites overlap.
+    if (gy < y && !localSleeping && !loRaFishFeeding &&
+        !loRaFishHomeTravelAnimation.active && !loragotchiDXHome.away &&
+        !loragotchiDXHome.committing)
+      drawHomeFishSprite(display,x,y,right,pose);
     if (!loRaFishGuestTravelAnimation.active) {
       display.setColor(UIColor::secondary_txt);
       drawLoRaFishName(display,27,loragotchiDXGuest.guestName,sizeof(loragotchiDXGuest.guestName));
@@ -4494,6 +4953,11 @@ static void drawLoRaFishAquarium(DisplayDriver& display, UITask* task) {
   } else if (loRaFishGuestTravelAnimation.active && !loRaFishGuestTravelAnimation.entering) {
     loRaFishDrawTravelAnimation(display,loRaFishGuestTravelAnimation);
   }
+
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+
+  tdeckSceneActive=false;
+#endif
 
   if (millis() < loRaFishEvolutionFlashUntil) {
     display.setColor(UIColor::secondary_txt);
@@ -4507,6 +4971,30 @@ static void drawLoRaFishAquarium(DisplayDriver& display, UITask* task) {
 }
 
 static void drawLoRaFishStats(DisplayDriver& display, UITask* task) {
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  {
+    tdeckPage(display,"PET STATS","");
+    char b[40];
+    tdeckPanel(display,8,24,304,48);
+    snprintf(b,sizeof(b),"Age %luh %02lum  |  G%u",(unsigned long)(fish.ageMinutes/60UL),(unsigned long)(fish.ageMinutes%60UL),(unsigned)loRaFishGeneration);
+    tdeckText(display,160,40,b,2);
+    tdeckPanel(display,8,80,304,52);
+    snprintf(b,sizeof(b),"Happiness %u%%",(unsigned)fish.happiness);
+    tdeckText(display,160,89,b,2);
+    display.setColor(0x326B); display.fillRect(20,113,280,8);
+    display.setColor(fish.happiness<30?0xFBA8:0x4EBD); display.fillRect(20,113,280*min(100,(int)fish.happiness)/100,8);
+    const char* labels[]={"RF EVENTS","MESSAGES","ACKS","BLE"};
+    for(int i=0;i<4;++i) {
+      int x=8+(i%2)*154,y=140+(i/2)*36;
+      tdeckPanel(display,x,y,150,32); tdeckText(display,x+75,y+3,labels[i],1,0xAEDD);
+      if(i==3) snprintf(b,sizeof(b),"%s",task->hasConnection()?"ON":"OFF");
+      else snprintf(b,sizeof(b),"%lu",(unsigned long)(i==0?fish.rfEvents:i==1?fish.messages:fish.txAcks));
+      tdeckText(display,x+75,y+15,b);
+    }
+    tdeckFooter(display,"1:NEXT   2:BACK"); return;
+  }
+#endif
+
   const int w=display.width();
   char generation[12];
   snprintf(generation,sizeof(generation),"G%u",(unsigned)loRaFishGeneration);
@@ -4541,6 +5029,18 @@ static void drawLoRaFishStats(DisplayDriver& display, UITask* task) {
 }
 
 static void drawLoRaFishClockPage(DisplayDriver& display, UITask* task) {
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  {
+    char tb[8],db[24]; bool valid=loRaFishClock(tb,sizeof(tb),db,sizeof(db));
+    tdeckPage(display,"CLOCK",task->hasConnection()?"PHONE":"MESH");
+    tdeckPanel(display,8,30,304,108); tdeckText(display,160,45,"LOCAL TIME",1,0xAEDD);
+    tdeckText(display,160,66,tb,4); tdeckText(display,160,112,db,2);
+    tdeckPanel(display,8,150,304,52); tdeckText(display,160,161,"TIME SOURCE",1,0xAEDD);
+    tdeckText(display,160,180,valid?"RTC + LOCAL OFFSET":"Build-time fallback",2);
+    tdeckFooter(display,"1:NEXT   2:BACK"); return;
+  }
+#endif
+
   const int w=display.width();
   char tb[8], db[24];
   bool meshTime = loRaFishClock(tb,sizeof(tb),db,sizeof(db));
@@ -4556,6 +5056,19 @@ static void drawLoRaFishClockPage(DisplayDriver& display, UITask* task) {
 }
 
 static void drawLoRaFishPairing(DisplayDriver& display) {
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  {
+    tdeckPage(display,"PHONE PAIRING","BLE");
+    uint32_t pin=the_mesh.getBLEPin(); char b[16];
+    tdeckPanel(display,8,28,304,114); tdeckText(display,160,42,"MeshCore Companion",2);
+    if(pin) { snprintf(b,sizeof(b),"%06lu",(unsigned long)pin); tdeckText(display,160,76,b,4); }
+    else tdeckText(display,160,82,"No PIN configured",2);
+    tdeckPanel(display,8,152,304,50); tdeckText(display,160,163,pin?"PIN for phone":"BLE security off",2);
+    tdeckText(display,160,187,pin?"Enter in companion app":"No pairing PIN required",1,0xAEDD);
+    tdeckFooter(display,"ENTER: next"); return;
+  }
+#endif
+
   const int w=display.width();
   drawLoRaFishHeader(display,"PHONE PAIRING","BLE");
 
@@ -4644,8 +5157,14 @@ display.setCursor(w/2+27, 17+LoRaFishLayout::bodyOffset(h));
 display.print("Z");
 
 display.setColor(UIColor::secondary_txt);
-display.fillRect(2,h-15,w-4,1);
-display.drawTextCentered(w/2,h-9,"Sleeping");
+#if !defined(LILYGO_TDECK) || !defined(LORAFISH_TDECK_PIXEL_ART)
+    display.fillRect(2,h-15,w-4,1);
+#endif
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+    display.drawTextCentered(w/2,19,"Sleeping");
+#else
+    display.drawTextCentered(w/2,h-9,"Sleeping");
+#endif
 }
 
 static void drawLoRaFishChannelNotice(DisplayDriver& display) {
@@ -4829,20 +5348,42 @@ static void drawLoRaFishNative(DisplayDriver& display, UITask* task) {
       loRaFishMonoDisplayNotice || loRaFishAdoptionEligible || loRaFishNeedsPetSetup || loRaFishValuePicker.active();
   if(loRaFishPage==0 && !notice) {
     const int ribbon=h>=96 ? 24 : 0;   // 160x80 panels have no room for a ribbon above the tank
+    int ribbonY=0;
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+    const bool bottomRibbon=true;
+    ribbonY=h-ribbon;
+    // Draw directly into the panel for fast native RGB565 blits. The ribbon
+    // is painted last, covering the bottom 24 rows of the scene.
+    drawLoRaFish(display,task);
+    display.setColor(UIColor::window_bkg);
+    display.fillRect(0,ribbonY,w,ribbon);
+#else
+    const bool bottomRibbon=false;
+#endif
     if(ribbon) {
       display.setTextSize(1);display.setColor(UIColor::secondary_txt);
       char line[80];
       snprintf(line,sizeof(line),"Age %luh %lum  G%u  Happy %u%%",
         (unsigned long)(fish.ageMinutes/60UL),(unsigned long)(fish.ageMinutes%60UL),
         (unsigned)loRaFishGeneration,(unsigned)fish.happiness);
-      display.drawTextEllipsized(3,2,w-6,line);
+      display.drawTextEllipsized(3,ribbonY+2,w-6,line);
       snprintf(line,sizeof(line),"RF %lu  Msg %lu  ACK %lu  BLE %s",
         (unsigned long)fish.rfEvents,(unsigned long)fish.messages,
         (unsigned long)fish.txAcks,task->hasConnection()?"on":"off");
-      display.drawTextEllipsized(3,13,w-6,line);
+      display.drawTextEllipsized(3,ribbonY+13,w-6,line);
     }
+    if(bottomRibbon) return;
     LoRaFishLayout::Region habitat(display,0,ribbon,w,h-ribbon);
     drawLoRaFish(habitat,task);
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  } else if (!notice && (loRaFishPage == 1 || loRaFishPage == 2 ||
+                         loRaFishPage == 3 || loRaFishPage == 4 ||
+                         loRaFishPage == LORAFISH_DX_CONTACT_PAGE)) {
+    // These themed pages already use native 320x240 coordinates. Page maps
+    // legacy 64px anchors and would stretch their cards off the screen.
+    LoRaFishLayout::Region nativePage(display,0,0,w,h);
+    drawLoRaFish(nativePage,task);
+#endif
   } else if(loRaFishListPage()) {
     LoRaFishLayout::Region flow(display,0,0,w,h); // identity mapping: rows are real panel rows
     drawLoRaFish(flow,task);
@@ -5100,10 +5641,14 @@ public:
       // Never set on e-ink or on panels where dimming does nothing (see loRaFishDimSlowSupported).
       if (loRaFishDimSlowActive()) return 1000;
 #if defined(LORAFISH_CARDPUTER_25D) && !defined(LORAFISH_25D_10FPS)
-      // Cardputer LCD uses a framebuffer; 100 ms = only 10 FPS and makes
-      // the pixel-stepped fish appear jerky. Target ~30 FPS on this board only.
-      // (LORAFISH_25D_10FPS keeps the usual rate, for battery-saving builds.)
+      // Cardputer LCD uses a framebuffer; target ~30 FPS so pixel-stepped fish
+      // movement looks smooth. (LORAFISH_25D_10FPS keeps the slower rate.)
       return loRaFishSimulationMode==2 ? 1000 : loRaFishSimulationMode==1 ? 100 : 33;
+#elif defined(LILYGO_TDECK)
+      // Keep the stable 25 FPS target for the full 320x240 RGB565 SPI transfer.
+      // Cosine easing and multi-frame fish animation smooth motion without
+      // pushing the 40 MHz panel bus beyond its practical bandwidth.
+      return loRaFishSimulationMode==2 ? 1000 : loRaFishSimulationMode==1 ? 250 : 40;
 #else
       return loRaFishSimulationMode==2 ? 1000 : loRaFishSimulationMode==1 ? 250 : 100;
 #endif

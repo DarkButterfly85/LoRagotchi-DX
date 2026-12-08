@@ -1,5 +1,8 @@
 #include <Arduino.h>
 #include "DataStore.h"
+#if defined(ESP32) && defined(LORAFISH_TDECK_NVS)
+#include <Preferences.h>
+#endif
 
 #if defined(EXTRAFS) || defined(QSPIFLASH)
   #define MAX_BLOBRECS 100
@@ -202,6 +205,19 @@ void DataStore::loadPrefs(NodePrefs& prefs) {
       //_fs->remove("/new_prefs"); // remove old
     }
   }
+#if defined(ESP32) && defined(LORAFISH_TDECK_NVS)
+  // Mesh preferences live on SPIFFS; keep the explicitly saved node name
+  // independently in NVS, like the T-Deck pet records.
+  Preferences names;
+  if (names.begin("lfgmesh", true)) {
+    char saved[sizeof(prefs.node_name)] = {};
+    if (names.isKey("name") && names.getString("name", saved, sizeof(saved)) > 0) {
+      memcpy(prefs.node_name, saved, sizeof(saved));
+      prefs.node_name[sizeof(saved)-1] = 0;
+    }
+    names.end();
+  }
+#endif
 }
 
 void DataStore::loadPrefsInt(const char *filename, NodePrefs& _prefs) {

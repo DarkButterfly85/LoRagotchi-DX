@@ -7,6 +7,17 @@ LoRagotchiChannel::Result LoRagotchiChannel::startupResult = LoRagotchiChannel::
 #include <Preferences.h>
 #endif
 
+#if defined(ESP32) && defined(LORAFISH_TDECK_NVS)
+static bool persistTDeckNodeName(const char* name) {
+  Preferences names;
+  if (!names.begin("lfgmesh", false)) return false;
+  names.putString("name", name);
+  const bool ok = names.isKey("name") && names.getString("name", "\001") == name;
+  names.end();
+  return ok;
+}
+#endif
+
 #ifndef LORAFISH_MONO_PIXEL_TINT_RGB565
 #if defined(HELTEC_LORA_V4_OLED)
 #define LORAFISH_MONO_PIXEL_TINT_RGB565 0x03B0
@@ -1613,6 +1624,11 @@ void MyMesh::handleCmdFrame(size_t len) {
   } else if (cmd_frame[0] == CMD_SET_ADVERT_NAME && len >= 2) {
     int nlen = len - 1;
     if (nlen > sizeof(_prefs.node_name) - 1) nlen = sizeof(_prefs.node_name) - 1; // max len
+#if defined(ESP32) && defined(LORAFISH_TDECK_NVS)
+    char candidate[sizeof(_prefs.node_name)] = {};
+    memcpy(candidate, &cmd_frame[1], nlen);
+    if (!persistTDeckNodeName(candidate)) { writeErrFrame(ERR_CODE_FILE_IO_ERROR); return; }
+#endif
     memcpy(_prefs.node_name, &cmd_frame[1], nlen);
     _prefs.node_name[nlen] = 0; // null terminator
     savePrefs();
@@ -2481,6 +2497,11 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
 
   if (memcmp(command, "set name ", 9) == 0) {
     if (AdvertDataParser::isValidName(&command[9])) {
+#if defined(ESP32) && defined(LORAFISH_TDECK_NVS)
+      char candidate[sizeof(_prefs.node_name)] = {};
+      StrHelper::strncpy(candidate, &command[9], sizeof(candidate));
+      if (!persistTDeckNodeName(candidate)) { strcpy(reply, "Error, name save failed"); return true; }
+#endif
       StrHelper::strncpy(_prefs.node_name, &command[9], sizeof(_prefs.node_name));
       savePrefs();
       strcpy(reply, "OK");

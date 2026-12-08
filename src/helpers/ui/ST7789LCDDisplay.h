@@ -113,6 +113,9 @@ public:
   void turnOff() override;
   void clear() override;
   void startFrame(ColorVal bkg = UIColor::window_bkg) override;
+#if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
+  int menuRowPitch() const override { return 24; }
+#endif
   void setTextSize(int sz) override;
   void setColor(ColorVal c) override;
   void setCursor(int x, int y) override;
@@ -120,6 +123,8 @@ public:
   void fillRect(int x, int y, int w, int h) override;
   void drawRect(int x, int y, int w, int h) override;
   void drawXbm(int x, int y, const uint8_t* bits, int w, int h) override;
+  void drawRGBBitmap(int x, int y, const uint16_t* pixels, int w, int h) override;
+  void drawRGBBitmapMasked(int x, int y, const uint16_t* pixels, const uint8_t* mask, int w, int h) override;
   uint16_t getTextWidth(const char* str) override;
   void endFrame() override;
 

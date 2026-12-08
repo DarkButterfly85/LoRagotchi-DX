@@ -53,6 +53,32 @@ public:
   virtual void fillRect(int x, int y, int w, int h) = 0;
   virtual void drawRect(int x, int y, int w, int h) = 0;
   virtual void drawXbm(int x, int y, const uint8_t* bits, int w, int h) = 0;
+  // Native RGB565 bitmap support. Colour drivers should override this for a
+  // single hardware/canvas blit; the fallback preserves compatibility.
+  virtual void drawRGBBitmap(int x, int y, const uint16_t* pixels, int w, int h) {
+    if (!pixels || w <= 0 || h <= 0) return;
+    for (int row = 0; row < h; ++row) {
+      for (int col = 0; col < w; ++col) {
+        setColor(pixels[static_cast<size_t>(row) * w + col]);
+        fillRect(x + col, y + row, 1, 1);
+      }
+    }
+  }
+  // RGB565 bitmap with a 1-bit, MSB-first transparency mask (one bit per pixel).
+  // The fast colour-panel implementation performs a single masked blit.
+  virtual void drawRGBBitmapMasked(int x, int y, const uint16_t* pixels,
+                                   const uint8_t* mask, int w, int h) {
+    if (!pixels || !mask || w <= 0 || h <= 0) return;
+    const int stride = (w + 7) / 8;
+    for (int row = 0; row < h; ++row) {
+      for (int col = 0; col < w; ++col) {
+        if (mask[static_cast<size_t>(row) * stride + col / 8] & (0x80 >> (col & 7))) {
+          setColor(pixels[static_cast<size_t>(row) * w + col]);
+          fillRect(x + col, y + row, 1, 1);
+        }
+      }
+    }
+  }
   virtual uint16_t getTextWidth(const char* str) = 0;
   virtual void drawTextCentered(int mid_x, int y, const char* str) {   // helper method (override to optimise)
     int w = getTextWidth(str);

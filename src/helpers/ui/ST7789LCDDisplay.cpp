@@ -224,6 +224,19 @@ void ST7789LCDDisplay::drawXbm(int x, int y, const uint8_t* bits, int w, int h) 
   }
 }
 
+// RGB565 art is stored in flash and copied directly to the active canvas/panel.
+void ST7789LCDDisplay::drawRGBBitmap(int x, int y, const uint16_t* pixels, int w, int h) {
+  if (!pixels || w <= 0 || h <= 0) return;
+  gfx().drawRGBBitmap(x, y - bandOffset(), pixels, w, h);
+}
+
+// Hardware-accelerated transparent RGB565 sprite blit for the T-Deck fish.
+void ST7789LCDDisplay::drawRGBBitmapMasked(int x, int y, const uint16_t* pixels,
+                                           const uint8_t* mask, int w, int h) {
+  if (!pixels || !mask || w <= 0 || h <= 0) return;
+  gfx().drawRGBBitmap(x, y - bandOffset(), pixels, mask, w, h);
+}
+
 uint16_t ST7789LCDDisplay::getTextWidth(const char* str) {
   int16_t x1, y1;
   uint16_t w, h;
