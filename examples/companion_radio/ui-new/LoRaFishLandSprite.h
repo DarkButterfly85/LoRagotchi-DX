@@ -1,6 +1,9 @@
 #pragma once
 #include "../LoRaFishSpecies.h"
 #include "LoRaFishLandArt.h"
+#if LORAGOTCHI_HAS_PLANTS
+#include "LoRaFishPlantArt.h"
+#endif
 
 // Same semantic-mask renderer as LoRaFishAirSprite; art is DRAFT first-pass (see
 // tools/land/generate_sprites.py). Palette resolved at runtime by the same
@@ -12,12 +15,46 @@
 // colour, mono and e-ink builds; it only changes which source row each column reads.
 // The art table must have exactly one 2-frame mask per registry entry (indexed by id-Dog). This is a roster
 // check, not a flash budget.
-static_assert(sizeof(LoRaFishLandArt::masks)==LoRaFishSpecies::landCount*2*192,"Land art rows match the Land roster");
+static_assert(sizeof(LoRaFishLandArt::masks)==LoRaFishSpecies::landArtCount*2*192,"Land art rows match the Land roster");
 namespace LoRaFishLandSprite {
+#if LORAGOTCHI_HAS_PLANTS
+// Sunflower and Cactus: each stage has its own picture at the stage's size (LoRaFishPlantArt.h), drawn
+// pixel for pixel; the two frames swap slowly on the clock (sunflower sways, cactus wiggles its arms).
+// Centred on x, y like the animals; same roles, palette and transparent pixels.
+template<class Display, class Colour>
+inline void drawPlant(Display& d,int x,int y,bool right,uint16_t id,uint8_t stage,
+                      uint32_t now,Colour body,Colour fins,Colour eyes,Colour background) {
+  const unsigned s=stage>3 ? 3 : stage;
+  const unsigned phase=(now/700U)&1U;
+  const unsigned width=LoRaFishPlantArt::width[s], height=LoRaFishPlantArt::height[s];
+  const uint8_t* mask=LoRaFishPlantArt::masks[id==LoRaFishSpecies::Sunflower ? 0 : 1][s][phase];
+  const Colour palette[]={background,body,fins,eyes};
+  for(unsigned dy=0;dy<height;++dy) {
+    auto roleAt=[&](unsigned dx) -> uint8_t {
+      const unsigned bit=dy*width+dx;
+      return (mask[bit/4]>>((bit%4)*2))&3;
+    };
+    for(unsigned dx=0;dx<width;) {
+      const unsigned start=dx;const uint8_t role=roleAt(dx++);
+      while(dx<width && roleAt(dx)==role)++dx;
+      if(!role)continue;
+      const int left=right ? (int)start-(int)width/2 : (int)width/2-(int)dx+1;
+      d.setColor(palette[role]);
+      d.fillRect(x+left,y+(int)dy-(int)height/2,(int)(dx-start),1);
+    }
+  }
+}
+#endif
 template<class Display, class Colour>
 inline void draw(Display& d,int x,int y,bool right,uint16_t id,uint8_t stage,
                  uint32_t now,Colour body,Colour fins,Colour eyes,Colour background,bool noseDown=false,bool stepped=false) {
   if (!LoRaFishSpecies::landKnown(id)) return; // caller preserves legacy fish
+#if LORAGOTCHI_HAS_PET_ROCK
+  if (LoRaFishSpecies::rock(id)) return;        // the Pet Rock has its own drawing (LoRaFishRock.h)
+#endif
+#if LORAGOTCHI_HAS_PLANTS
+  if (LoRaFishSpecies::plant(id)) { drawPlant(d,x,y,right,id,stage,now,body,fins,eyes,background); return; }
+#endif
   // Natural-idle animals step by distance walked, so a standing animal holds one still frame.
   // stepped: a walk-fly animal (Griffin) on foot, see LoRaFishSpecies::steppedByPose; in the air it flaps on the clock.
   const unsigned phase=(stepped || LoRaFishSpecies::steppedByDistance(id)) ? (unsigned)(((x<0?-x:x)/5)&1) : (now/280U)&1U;

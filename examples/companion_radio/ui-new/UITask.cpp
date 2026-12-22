@@ -135,6 +135,9 @@ static void tdeckTouchPoll() {
 #if LORAGOTCHI_HAS_LAND
 #include "LoRaFishLandSprite.h"
 #endif
+#if LORAGOTCHI_HAS_PET_ROCK
+#include "LoRaFishRock.h"
+#endif
 #endif
 #include "../MyMesh.h"
 #include "../LoRagotchiChannelStatus.h"
@@ -781,7 +784,10 @@ static void openLoRaFishValue(LoRaFishSetting setting) {
       return;
 #elif LORAGOTCHI_SPECIES_EDITION
       // Mystery egg is the first entry of the list; animals follow it.
-      value = loRaFishMysterySelected ? 0 : LoRaFishSpecies::selectionIndex(loRaFishSpecies) + 1;
+      // Still on the list's first animal: open at the build's setup species instead (Mesh Pocket: Sunflower).
+      // An unfinished setup is saved with that first animal, so the saved species can't be relied on here.
+      value = loRaFishMysterySelected ? 0 : LoRaFishSpecies::selectionIndex(
+          LoRaFishSpecies::selectionIndex(loRaFishSpecies) ? loRaFishSpecies : LoRaFishSpecies::setupSpecies()) + 1;
       count = LoRaFishSpecies::selectableCount + 1;
 #endif
       break;
@@ -1141,7 +1147,7 @@ static void resetLoRaFishPet() {
   loRaFishNextPoopAt = 0;
   loRaFishCleaning = false;
   loRaFishGeneration = 1;
-  loRaFishSpecies=loRaFishEggSpecies=LoRaFishSpecies::freshSpecies;
+  loRaFishSpecies=loRaFishEggSpecies=LoRaFishSpecies::setupSpecies();
   loRaFishMysterySelected=false; loRaFishMemorialCaptured=false;
   loRaFishMysterySeed=0; loRaFishNeedsPetSetup=(LORAGOTCHI_SPECIES_EDITION!=0); loRaFishPetSetupField=0;
   loRaFishPendingEgg = false;
@@ -1531,7 +1537,7 @@ static void loadLoRaFishSettings() {
   // Only a genuinely fresh game starts with the edition default. Established
   // legacy DAT saves still default to fish when SPC1 is absent/corrupt.
   loRaFishSpecies=loRaFishEggSpecies=loRaFishNeedsPetSetup ?
-      LoRaFishSpecies::freshSpecies : LoRaFishSpecies::TropicalFish;
+      LoRaFishSpecies::setupSpecies() : LoRaFishSpecies::TropicalFish;
   loRaFishMysterySeed=0;
   loRaFishMysterySelected=false; loRaFishMemorialCaptured=false;
   loRaFishMemorialKey=0; loRaFishMemorialBody=loRaFishMemorialScales=0;
@@ -2632,6 +2638,30 @@ static void drawTDeck3DFish(DisplayDriver& d, int x, int y, bool right,
 }
 #endif
 
+#if LORAGOTCHI_HAS_PET_ROCK
+// Pet Rock (557), drawn by LoRaFishRock.h. The home rock turns at three points of its day (between
+// its Wake and Sleep hours); a visiting rock (pose PoseVisitor) only wobbles. Asleep (pose
+// PoseAsleep) its eyes are closed. Mono screens have no greys: the whole body (speckles, shine and
+// moss included) takes the pet's colour, the eyes the paper and ink, and the closed lids the paper,
+// to stand out on the body.
+static void drawLoRaFishRock(DisplayDriver& d,int x,int y,uint8_t stage,ColorVal body,ColorVal fins,uint8_t pose) {
+  const bool asleep=(pose&LoRaFishSpecies::PoseAsleep)!=0, home=(pose&LoRaFishSpecies::PoseVisitor)==0;
+  const uint32_t now=(uint32_t)millis();
+  if (home && !asleep) {
+    const int64_t local=loRaFishLocalEpoch();
+    LoRaFishRock::tickHome(now,(int)(local/60%1440),(int32_t)(local/86400),loRaFishWakeHour,loRaFishSleepHour);
+  }
+  LoRaFishRock::Colours<ColorVal> c;
+  if (loRaFishColorDisplay) {
+    const unsigned light=((body>>11)&31)*299*2+((body>>5)&63)*587+(body&31)*114*2;
+    c={body,fins,fins,0xDEFB,0x2104,0xDEFB,(ColorVal)(light>=31500 ? 0x2104 : 0xDEFB)};
+  } else {
+    c={body,body,body,body,UIColor::primary_txt,UIColor::window_bkg,UIColor::window_bkg};
+  }
+  LoRaFishRock::draw(d,x,y,stage,LoRaFishRock::poseAt(now,home,asleep),asleep,c);
+}
+#endif
+
 // pose = LoRaFishSpecies::Pose* bits from habitatPosition. Only a LANDED flyer gets a frozen wing frame;
 // a hovering fish wobbles at half speed; everything else (every airborne flyer) keeps the live clock.
 static void drawFishSpriteForStage(DisplayDriver& d,int x,int y,bool right,uint8_t stage,
@@ -2670,6 +2700,9 @@ static void drawFishSpriteForStage(DisplayDriver& d,int x,int y,bool right,uint8
       const unsigned light=((body>>11)&31)*299*2+((body>>5)&63)*587+(body&31)*114*2;
       eyes=loRaFishColorDisplay ? (light>=31500 ? 0x2104 : 0xDEFB) : UIColor::window_bkg;
     }
+#if LORAGOTCHI_HAS_PET_ROCK
+    if (LoRaFishSpecies::rock(species)) { drawLoRaFishRock(d,x,y,stage,body,fins,pose); d.setColor(UIColor::primary_txt); return; }
+#endif
 #if LORAGOTCHI_DXPRO
     if (LoRaFishSpecies::landKnown(species))
       LoRaFishLandSprite::draw(d,x,y,right,species,stage,animNow,
@@ -4504,12 +4537,12 @@ static void drawLoRaFishAirHabitat(DisplayDriver& display) {
   const int cloudY[3]={top+5,top+17,top+8};
   display.setColor(UIColor::secondary_txt);
   // Pixel sun with small rays, tucked into the upper-right sky.
-  const int sx=w-28,sy=top+9;
-  display.drawRect(sx-5,sy-5,11,11);
-  display.fillRect(sx-2,sy-7,5,1);
-  display.fillRect(sx-2,sy+7,5,1);
-  display.fillRect(sx-8,sy,2,1);
-  display.fillRect(sx+7,sy,2,1);
+  const int sx=w-18,sy=top-6;
+  display.drawRect(sx-3,sy-3,7,7);
+  display.fillRect(sx-1,sy-5,3,1);
+  display.fillRect(sx-1,sy+5,3,1);
+  display.fillRect(sx-6,sy,2,1);
+  display.fillRect(sx+5,sy,2,1);
   // Three gently drifting, stepped pixel clouds.
   for (int i=0;i<3;i++) {
     const int x=(cloudX[i]+w+48-(drift/(i+2)))%(w+48)-24;
@@ -4570,12 +4603,13 @@ static void drawLoRaFishLandHabitat(DisplayDriver& display) {
   if (loRaFishColorDisplay) { drawLoRaFishLandColour(display); return; }
 #endif
   display.setColor(UIColor::secondary_txt);
-  const int sx=w-28,sy=top+9;
-  display.drawRect(sx-5,sy-5,11,11);
-  display.fillRect(sx-2,sy-7,5,1);
-  display.fillRect(sx-2,sy+7,5,1);
-  display.fillRect(sx-8,sy,2,1);
-  display.fillRect(sx+7,sy,2,1);
+  // Sun: a small square with four short rays, up in the open sky at the top right.
+  const int sx=w-18,sy=top-6;
+  display.drawRect(sx-3,sy-3,7,7);
+  display.fillRect(sx-1,sy-5,3,1);
+  display.fillRect(sx-1,sy+5,3,1);
+  display.fillRect(sx-6,sy,2,1);
+  display.fillRect(sx+5,sy,2,1);
   const int ridge=bottom-10;
   for(int x=0;x<w;x+=16) {
     const int rise=((x/16)%4==0)?7:((x/16)%4==1?4:2);
@@ -4850,6 +4884,11 @@ static void drawLoRaFishAquarium(DisplayDriver& display, UITask* task) {
     LoRaFishSpecies::habitatPosition(loRaFishSpecies,fish.evolution,w,(uint32_t)millis(),0,x,y,right,LoRaFishSpecies::idleMotionFor(loRaFishSpecies,display.isEink()),&pose,idleFloorY,idleAirY);
 
   const int bodyOffset=LoRaFishLayout::bodyOffset(h);
+#if LORAGOTCHI_HAS_PLANTS
+  const bool homeRooted=LoRaFishSpecies::rooted(loRaFishSpecies); // a plant (or the Pet Rock) stays where it stands: fed and asleep in place
+#else
+  const bool homeRooted=false;
+#endif
 #ifdef LORAGOTCHI_NATIVE_UI
   if (h>64 && !(pose&LoRaFishSpecies::PoseOwnsY) && (!LoRaFishSpecies::waterMotion(loRaFishSpecies) || loRaFishSpecies==LoRaFishSpecies::Jellyfish))
     y=30+(int)(11*sinf(millis()/5100.0f));
@@ -4867,6 +4906,7 @@ static void drawLoRaFishAquarium(DisplayDriver& display, UITask* task) {
   if (loRaFishFeeding) {
     const unsigned long elapsed=millis()-loRaFishFeedStarted;
     const int foodX=w/2+18;
+    const int foodDropX=homeRooted ? x+12 : foodX; // a plant's food lands beside it
     const int targetX=foodX-15;
     const int targetY=35+bodyOffset;
 
@@ -4874,10 +4914,10 @@ static void drawLoRaFishAquarium(DisplayDriver& display, UITask* task) {
       const float dropProgress=elapsed/(float)LORAFISH_FEED_DROP_MS;
       const int foodY=18+bodyOffset+(int)(16*dropProgress);
       display.setColor(UIColor::primary_txt);
-      display.fillRect(foodX,foodY,2,2);
+      display.fillRect(foodDropX,foodY,2,2);
     }
 
-    if (elapsed>=LORAFISH_FEED_NOTICE_MS && elapsed<LORAFISH_FEED_DONE_MS) {
+    if (!homeRooted && elapsed>=LORAFISH_FEED_NOTICE_MS && elapsed<LORAFISH_FEED_DONE_MS) {
       if (!loRaFishFeedChasing) {
         loRaFishFeedStartX=x;
         loRaFishFeedStartY=y;
@@ -4921,7 +4961,7 @@ static void drawLoRaFishAquarium(DisplayDriver& display, UITask* task) {
 
  drawLoRaFishHygiene(display);
   const bool localSleeping = loRaFishIsSleeping();
-  const int homeTargetX=localSleeping ? (loragotchiDXGuest.present ? w/3 : w/2-5) : x;
+  const int homeTargetX=localSleeping ? ((loragotchiDXGuest.present && !homeRooted) ? w/3 : w/2-5) : x;
   const int homeTargetY=localSleeping ? 38+bodyOffset : y;
   loRaFishBeginTravelAnimation(loRaFishHomeTravelAnimation,w,homeTargetX,homeTargetY);
   if (!loragotchiDXHome.away && !loragotchiDXHome.committing) {
@@ -4931,9 +4971,9 @@ static void drawLoRaFishAquarium(DisplayDriver& display, UITask* task) {
     if (loRaFishHomeTravelAnimation.active && loRaFishHomeTravelAnimation.entering)
       homeTraveling=loRaFishDrawTravelAnimation(display,loRaFishHomeTravelAnimation);
     if (!homeTraveling && !loRaFishHomeTravelAnimation.active && localSleeping) {
-      const int sleepX = loragotchiDXGuest.present ? w/3 : w/2-5;
+      const int sleepX = (loragotchiDXGuest.present && !homeRooted) ? w/3 : w/2-5;
       const int sleepY = 38+bodyOffset;
-      drawHomeFishSprite(display,sleepX,sleepY,true);
+      drawHomeFishSprite(display,sleepX,sleepY,true,LoRaFishSpecies::PoseAsleep);
       display.setColor(UIColor::primary_txt);
       display.setCursor(min(w-4,sleepX+12), max(17,sleepY-11)); display.print("z");
       display.setCursor(min(w-4,sleepX+19), max(12,sleepY-16)); display.print("Z");
@@ -5003,7 +5043,7 @@ static void drawLoRaFishAquarium(DisplayDriver& display, UITask* task) {
         loRaFishGuestTravelAnimation.entering &&
         loRaFishDrawTravelAnimation(display,loRaFishGuestTravelAnimation);
     if (!guestEntering && !loRaFishGuestTravelAnimation.active)
-      drawFishSpriteForStage(display,gx,gy,gright,loragotchiDXGuest.stage,loRaFishGuestRenderAppearance(),loragotchiDXGuest.species,gpose);
+      drawFishSpriteForStage(display,gx,gy,gright,loragotchiDXGuest.stage,loRaFishGuestRenderAppearance(),loragotchiDXGuest.species,gpose|LoRaFishSpecies::PoseVisitor);
     // If the visitor is farther back (higher in the water column), redraw the
     // home fish last so it correctly occludes the visitor where their sprites overlap.
     if (gy < y && !localSleeping && !loRaFishFeeding &&
@@ -5012,7 +5052,17 @@ static void drawLoRaFishAquarium(DisplayDriver& display, UITask* task) {
       drawHomeFishSprite(display,x,y,right,pose);
     if (!loRaFishGuestTravelAnimation.active) {
       display.setColor(UIColor::secondary_txt);
+#if LORAGOTCHI_HAS_PLANTS
+      // Land builds with the plants: the visitor's name sits at the left, just above
+      // the hills, so it stays off the home pet in the middle. Up to 7 letters, so it ends before
+      // the home pet; longer names are cut short.
+      char guestText[8];
+      LoRaFishText::display(guestText,sizeof(guestText),loragotchiDXGuest.guestName,sizeof(loragotchiDXGuest.guestName));
+      display.setCursor(2,26);
+      display.print(guestText);
+#else
       drawLoRaFishName(display,27,loragotchiDXGuest.guestName,sizeof(loragotchiDXGuest.guestName));
+#endif
     }
   } else if (loRaFishGuestTravelAnimation.active && !loRaFishGuestTravelAnimation.entering) {
     loRaFishDrawTravelAnimation(display,loRaFishGuestTravelAnimation);
@@ -5207,7 +5257,7 @@ static void drawLoRaFishSleeping(DisplayDriver& display, UITask* task) {
   drawLoRaFishHeader(display,loRaFishDisplayName(),tb);
   drawLoRaFishTankBattery(display,task,tb);
 
- drawHomeFishSprite(display,w/2-5,38+LoRaFishLayout::bodyOffset(h),true);
+ drawHomeFishSprite(display,w/2-5,38+LoRaFishLayout::bodyOffset(h),true,LoRaFishSpecies::PoseAsleep);
 
 display.setColor(UIColor::primary_txt);
 
@@ -5303,11 +5353,19 @@ static void drawLoRaFishMonoDisplayNotice(DisplayDriver& display) {
 }
 
 static void drawLoRaFishAdoption(DisplayDriver& display) {
-  drawLoRaFishHeader(display,"AQUARIUM EGGS","");
+  // Land and Air pets live in a terrarium, Water pets in an aquarium.
+#if LORAGOTCHI_LAND_EDITION || LORAGOTCHI_AIR_EDITION
+  const char* const eggsTitle="TERRARIUM EGGS";
+  const char* const eggsFound="Terrarium detected!";
+#else
+  const char* const eggsTitle="AQUARIUM EGGS";
+  const char* const eggsFound="Aquarium detected!";
+#endif
+  drawLoRaFishHeader(display,eggsTitle,"");
   display.setColor(UIColor::primary_txt);
   const bool saving=loRaFishEggApplying || loRaFishEggSession.phase==LoRaFishEgg::Offered;
   display.drawTextCentered(display.width()/2,17,saving ? "Saving egg..." :
-      loRaFishEggSession.phase==LoRaFishEgg::Choose ? "Aquarium detected!" : "Looking for eggs...");
+      loRaFishEggSession.phase==LoRaFishEgg::Choose ? eggsFound : "Looking for eggs...");
   display.drawTextEllipsized(3,29,display.width()-6,loRaFishEggTankName);
   display.drawTextCentered(display.width()/2,41,saving ? "Retrying if needed" :
       loRaFishEggSession.phase==LoRaFishEgg::Choose ? "Choose egg in app" : "Checking support");
