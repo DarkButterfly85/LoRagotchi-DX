@@ -77,6 +77,13 @@ for alias,parent in land.items():
   if key not in {'extends','build_flags'}:assert a[key]==value,(alias,key)
  assert a['build_flags']==p['build_flags']+['-D LORAGOTCHI_LAND_EDITION=1'],alias
  assert 'LORAGOTCHI_LAND_EDITION' not in ' '.join(p['build_flags']),parent
-assert {s[4:] for s in config if s.startswith('env:land_')}==set(land)
+# Full Land builds of their own, not aliases of a DX target: the Mesh Pocket e-ink build.
+land_own={'land_heltec_mesh_pocket_ble'}
+for name in land_own:
+ assert 'env:'+name in picker,name
+ flags=config['env:'+name]['build_flags']
+ for expected in ['-D LORAFISH_UI=1','-D LORAGOTCHI_LAND_EDITION=1','-D LORAFISH_EINK_CANVAS=1']:
+  assert expected in flags,(name,expected)
+assert {s[4:] for s in config if s.startswith('env:land_')}==set(land)|land_own
 assert not any('LAND' in ' '.join(config[s]['build_flags']) for s in config if not s.startswith('env:land_') and 'build_flags' in config[s])
-print('PASS 16 Land aliases; original DX/Water/Air hardware, radio, memory and dependencies unchanged')
+print('PASS 16 Land aliases and the Mesh Pocket Land build; original DX/Water/Air hardware, radio, memory and dependencies unchanged')
