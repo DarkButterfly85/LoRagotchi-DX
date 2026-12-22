@@ -54,9 +54,13 @@ struct LoRaFishDisplayRows {
   bool partial = false;
   bool dimSlow = false;
   bool serialSpeed = false;     // Nova link speed (NovaBaud.h): only where Serial is a real UART
+  bool brightness = true;       // false on the e-ink canvas builds (LORAFISH_EINK_CANVAS): no brightness on e-ink
+  bool rendering = true;        // false there too: Game rendering only sets the frame rate, which the panel sets
   bool tester = kLoRaFishTesterFirmware;
   bool available(LoRaFishDisplayRow row) const {
     switch (row) {
+      case LoRaFishDisplayRow::Brightness: return brightness;
+      case LoRaFishDisplayRow::Rendering: return rendering;
       case LoRaFishDisplayRow::Colour: return !colourDisplay || tester;  // pet colours: tester only
       case LoRaFishDisplayRow::Species: return speciesEdition && (animalSet || tester);  // Animal set: always; plain species list: tester only
       case LoRaFishDisplayRow::Orientation: return orientation;

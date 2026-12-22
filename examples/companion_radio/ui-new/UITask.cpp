@@ -532,10 +532,18 @@ static const LoRaFishThemePalette loRaFishThemes[] = {
 };
 static constexpr uint8_t LORAFISH_COLOR_THEME_COUNT = sizeof(loRaFishThemes) / sizeof(loRaFishThemes[0]);
 static const char* loRaFishColorNames[] = {"Coral", "Tangerine", "Gold", "Mint", "Lagoon", "Orchid", "Mono"};
+#ifdef LORAFISH_EINK_CANVAS
+// E-ink has no OLED colour to report: these are the two looks this panel offers.
+static const char* loRaFishMonoDisplayColourNames[] = {"Mono", "Dithered mono"};
+static constexpr uint8_t LORAFISH_MONO_DISPLAY_COLOUR_COUNT = 2;
+static constexpr uint16_t loRaFishMonoDisplayTints[] = {0xFFFF, 0xFFFF};
+static constexpr uint8_t LORAFISH_EINK_DITHERED = 1;
+#else
 static const char* loRaFishMonoDisplayColourNames[] = {"Blue OLED", "White OLED", "Yellow/Blue OLED"};
 static constexpr uint8_t LORAFISH_MONO_DISPLAY_COLOUR_COUNT = 3;
 // Blue and yellow/blue SSD1306 panels emit cyan where the fish lives (bottom 3/4).
 static constexpr uint16_t loRaFishMonoDisplayTints[] = {0x03B0, 0xFFFF, 0x03B0};
+#endif
 static uint16_t loRaFishMonoDisplayTint() {
   return loRaFishMonoDisplayTints[min(loRaFishMonoDisplayColour,
                                       (uint8_t)(LORAFISH_MONO_DISPLAY_COLOUR_COUNT - 1))];
@@ -599,7 +607,11 @@ static void loRaFishSyncDXAppearance() {
   loragotchiDXLocalScalesColorIndex=appearance.scales;
   loragotchiDXLocalEyesColorIndex=appearance.eyes;
   loragotchiDXLocalSpecies=loRaFishSpecies;
+#ifdef LORAFISH_EINK_CANVAS
+  loragotchiDXLocalMonoPanel=1;  // visits report a white panel in either look
+#else
   loragotchiDXLocalMonoPanel=loRaFishMonoDisplayColour;
+#endif
   loragotchiDXLocalMonoPixelTint=loRaFishMonoDisplayTint();
 }
 #endif
@@ -698,6 +710,11 @@ static LoRaFishDisplayRows loRaFishDisplayRows() {
   rows.partial = loRaFishPartialSupported;
   rows.dimSlow = loRaFishDimSlowSupported;
   rows.serialSpeed = NovaBaud::shown();
+#ifdef LORAFISH_EINK_CANVAS
+  // E-ink canvas builds: no brightness on e-ink, and Game rendering only changes the frame rate.
+  rows.brightness = false;
+  rows.rendering = false;
+#endif
   return rows;
 }
 static uint8_t loRaFishDisplayOptionCount() {
@@ -868,7 +885,12 @@ static void selectLoRaFishValue() {
     case LoRaFishSetting::WakeSound: loRaFishWakeSound = value; break;
     case LoRaFishSetting::SleepSound: loRaFishSleepSound = value; break;
     case LoRaFishSetting::MessageSound: loRaFishMessageSound = value; break;
-    case LoRaFishSetting::MonoDisplayColour: loRaFishMonoDisplayColour = value; loRaFishMonoDisplayColourKnown = true; break;
+    case LoRaFishSetting::MonoDisplayColour:
+      loRaFishMonoDisplayColour = value; loRaFishMonoDisplayColourKnown = true;
+#ifdef LORAFISH_EINK_CANVAS
+      ::display.setDithered(value == LORAFISH_EINK_DITHERED);
+#endif
+      break;
   }
 #ifdef LORAFISH_UI
   loRaFishSyncDXAppearance();
@@ -2614,6 +2636,9 @@ static void drawTDeck3DFish(DisplayDriver& d, int x, int y, bool right,
 // a hovering fish wobbles at half speed; everything else (every airborne flyer) keeps the live clock.
 static void drawFishSpriteForStage(DisplayDriver& d,int x,int y,bool right,uint8_t stage,
                                   const LoRaFishAppearance& appearance,uint16_t species=0,uint8_t pose=0) {
+#ifdef LORAFISH_EINK_CANVAS
+  EinkFishShading fishShading(::display);   // dithered mono: what is drawn here is the pet
+#endif
   const uint32_t animNow=LoRaFishSpecies::animClock(pose,(uint32_t)millis());
   (void)animNow; // unused by builds without the species sprites
 #if defined(LILYGO_TDECK) && defined(LORAFISH_TDECK_PIXEL_ART)
@@ -2838,11 +2863,36 @@ static uint16_t loRaFishDisplayBattery(UITask* task) {
   return loRaFishBatteryMilliVolts;
 }
 
+#if defined(BATT_CURVE_LIPO_4V2)
+// Standard 4.2 V LiPo open-circuit voltage curve, as calcBatteryPercentage() on pelgraine/MeshCore
+// delete-me (set by the Mesh Pocket builds there and here).
+static int battCurveLipo4v2Percent(uint16_t batteryMilliVolts) {
+  static const uint16_t curve_v[] = { 4180, 4060, 3980, 3880, 3800, 3740, 3680, 3620, 3570, 3530, 3480, 3360, 3000 };
+  static const uint8_t  curve_p[] = {  100,   90,   80,   70,   60,   50,   40,   30,   20,   15,   10,    5,    0 };
+  const int curve_len = (int)(sizeof(curve_v) / sizeof(curve_v[0]));
+  if (batteryMilliVolts >= curve_v[0]) return 100;
+  if (batteryMilliVolts <= curve_v[curve_len - 1]) return 0;
+  for (int i = 0; i < curve_len - 1; i++) {
+    if (batteryMilliVolts <= curve_v[i] && batteryMilliVolts > curve_v[i + 1]) {
+      return (int)curve_p[i + 1] +
+        (int)((batteryMilliVolts - curve_v[i + 1]) * (curve_p[i] - curve_p[i + 1])) /
+        (int)(curve_v[i] - curve_v[i + 1]);
+    }
+  }
+  return 0;
+}
+#endif
+
 // Colour screens follow a Li-ion discharge curve and show a time-left estimate.
-// Monochrome and e-ink keep the original straight 3.3-4.2 V line, unchanged.
+// Monochrome and e-ink keep the original straight 3.3-4.2 V line, unchanged,
+// except builds that set BATT_CURVE_LIPO_4V2 (the 4.2 V LiPo curve above).
 static int loRaFishBatteryPercent(uint16_t mv) {
   if (loRaFishColorDisplay) return LoRaFishBattery::percent(mv);
+#if defined(BATT_CURVE_LIPO_4V2)
+  return battCurveLipo4v2Percent(mv);
+#else
   return constrain(((int)mv - 3300) * 100 / 900, 0, 100);
+#endif
 }
 
 static LoRaFishBattery::Tracker loRaFishBatteryTracker;
@@ -3577,8 +3627,17 @@ static void drawLoRaFishPetSetup(DisplayDriver& display) {
   const char* rows[]={LoRaFishSpecies::label(loRaFishSpecies),"Mystery colours",
       loRaFishColorDisplay ? "Choose colours" : "Keep colours","Start pet"};
   display.setColor(UIColor::primary_txt);
+#ifdef LORAFISH_EINK_CANVAS
+  // Colours don't show on this panel, so setup is just the species and Start pet.
+  static const uint8_t einkRows[]={0,3};
+  for (uint8_t line=0;line<2;++line) {
+    const uint8_t i=einkRows[line];
+    drawLoRaFishMenuLabel(display,LoRaFishMenuLayout::rowYFor(display,line),i==loRaFishPetSetupField,rows[i]);
+  }
+#else
   for (uint8_t i=0;i<4;++i)
     drawLoRaFishMenuLabel(display,LoRaFishMenuLayout::rowYFor(display,i),i==loRaFishPetSetupField,rows[i]);
+#endif
   drawLoRaFishMenuHint(display, true);
 }
 static void drawLoRaFishColorMenu(DisplayDriver& display) {
@@ -3618,7 +3677,12 @@ static void drawLoRaFishTimeoutMenu(DisplayDriver& display) {
   drawLoRaFishHeader(display,"TIMEOUT","");
 
   display.setColor(UIColor::primary_txt);
-  for (uint8_t row=0; row<3; row++) {
+#ifdef LORAFISH_EINK_CANVAS
+  const uint8_t rowCount=2;  // no Dim after on e-ink
+#else
+  const uint8_t rowCount=3;
+#endif
+  for (uint8_t row=0; row<rowCount; row++) {
     const uint8_t setting=row==0 ? loRaFishTimeoutAwakeSetting
                                  : row==1 ? loRaFishTimeoutAsleepSetting : loRaFishAlwaysOnDimSetting;
     const char* label=row==0 ? "Awake" : row==1 ? "Asleep" : "Dim after";
@@ -5225,9 +5289,15 @@ static void drawLoRaFishMonoDisplayNotice(DisplayDriver& display) {
   const int x = display.width() / 2;
   drawLoRaFishHeader(display, "MONO SCREEN COLOUR", "");
   display.setColor(UIColor::primary_txt);
+#ifdef LORAFISH_EINK_CANVAS
+  display.drawTextCentered(x, 18, "Mono is the default.");
+  display.drawTextCentered(x, 28, "Try dithered mono in");
+  display.drawTextCentered(x, 38, "Options > Display.");
+#else
   display.drawTextCentered(x, 18, "Choose your OLED panel");
   display.drawTextCentered(x, 28, "so colour peers can");
   display.drawTextCentered(x, 38, "render your visitor.");
+#endif
   display.setColor(UIColor::secondary_txt);
   display.drawTextCentered(x, 56, "CLICK TO DISMISS");
 }
@@ -5649,6 +5719,8 @@ public:
       // Cosine easing and multi-frame fish animation smooth motion without
       // pushing the 40 MHz panel bus beyond its practical bandwidth.
       return loRaFishSimulationMode==2 ? 1000 : loRaFishSimulationMode==1 ? 250 : 40;
+#elif defined(LORAFISH_EINK_CANVAS)
+      return LORAFISH_EINK_TANK_MS;  // wait after each panel refresh, set in platformio.ini
 #else
       return loRaFishSimulationMode==2 ? 1000 : loRaFishSimulationMode==1 ? 250 : 100;
 #endif
@@ -6014,13 +6086,21 @@ public:
     } else if (loRaFishPage == 12) {
       loRaFishDisplayOption = move(loRaFishDisplayOption, loRaFishDisplayOptionCount());
     } else if (loRaFishPage == LORAFISH_PET_SETUP_PAGE) {
+#ifdef LORAFISH_EINK_CANVAS
+      loRaFishPetSetupField = loRaFishPetSetupField ? 0 : 3;  // species and Start pet only
+#else
       loRaFishPetSetupField = move(loRaFishPetSetupField,4);
+#endif
     } else if (loRaFishPage == 9) {
       loRaFishColorField = move(loRaFishColorField, (loRaFishNeedsAppearanceSetup || loRaFishNeedsPetSetup) ? 4 : 3);
     } else if (loRaFishPage == 10) {
       loRaFishTimeField = move(loRaFishTimeField, 3);
     } else if (loRaFishPage == 11) {
+#ifdef LORAFISH_EINK_CANVAS
+      loRaFishTimeoutField = move(loRaFishTimeoutField, 2);  // no Dim after on e-ink
+#else
       loRaFishTimeoutField = move(loRaFishTimeoutField, 3);
+#endif
     } else if (loRaFishPage == 14) {
       loRaFishSoundField = move(loRaFishSoundField, 4);
     } else if (loRaFishPage == 16) {
@@ -6282,6 +6362,9 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   loRaFishColorDisplay = display && display->supportsColor();
   loRaFishEinkDisplay = display && display->isEink();
   loRaFishDimSlowSupported = display && display->supportsBrightness() && !display->isEink();
+#ifdef LORAFISH_EINK_CANVAS
+  loRaFishTheme = 1;  // light (paper) tank by default; a saved Theme setting still wins
+#endif
   loadLoRaFish();
   loadLoRaFishSettings();
   loadLoRaFishEggReceipt();
@@ -6301,6 +6384,9 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
 #endif
   applyLoRaFishTheme();
   loRaFishMonoDisplayNotice = !loRaFishColorDisplay && !loRaFishMonoDisplayColourKnown;
+#ifdef LORAFISH_EINK_CANVAS
+  ::display.setDithered(loRaFishMonoDisplayColour == LORAFISH_EINK_DITHERED);
+#endif
 #ifdef PIN_BUZZER
   buzzer.setVolume(loRaFishBuzzerVolume);
   buzzer.startup();
