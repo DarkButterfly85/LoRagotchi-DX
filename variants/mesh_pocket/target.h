@@ -10,7 +10,11 @@
 #include "MeshPocket.h"
 
 #ifdef DISPLAY_CLASS
+#if defined(LORAFISH_EINK_CANVAS)
+#include <helpers/ui/EinkCanvasDisplay.h>   // LoRaGotchi: the 128x64 picture scaled onto the panel
+#else
 #include <helpers/ui/GxEPDDisplay.h>
+#endif
 #include <helpers/ui/MomentaryButton.h>
 #endif
 

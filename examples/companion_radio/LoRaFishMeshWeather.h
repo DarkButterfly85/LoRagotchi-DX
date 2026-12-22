@@ -40,6 +40,7 @@
 #define LORAFISH_EINK_CLASS_GxEPDDisplay 1
 #define LORAFISH_EINK_CLASS_E213Display 1
 #define LORAFISH_EINK_CLASS_E290Display 1
+#define LORAFISH_EINK_CLASS_EinkCanvasDisplay 1
 #define LORAFISH_EINK_PASTE_(a, b) a##b
 #define LORAFISH_EINK_PASTE(a, b) LORAFISH_EINK_PASTE_(a, b)
 #ifdef DISPLAY_CLASS
